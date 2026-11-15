@@ -1,9 +1,6 @@
 use nom::{bytes::streaming::tag_no_case, sequence::tuple, IResult};
 
-use crate::{
-    parser::core::{number_64, paren_delimited},
-    types::*,
-};
+use crate::{parser::core::number_64, types::*};
 
 // Extends status-att/status-att-list defined in rfc8438
 // [RFC8438](https://tools.ietf.org/html/rfc8438)
