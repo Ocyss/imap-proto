@@ -1,10 +1,10 @@
 use nom::{
     branch::alt,
     bytes::streaming::{tag, tag_no_case},
-    character::streaming::char,
+    character::streaming::{char, space0},
     combinator::{map, opt},
-    multi::many1,
-    sequence::{delimited, preceded, tuple},
+    multi::many0,
+    sequence::{delimited, pair, preceded, tuple},
     IResult,
 };
 use std::borrow::Cow;
@@ -56,7 +56,7 @@ fn body_ext_1part(i: &[u8]) -> IResult<&[u8], BodyExt1Part<'_>> {
         opt_opt(preceded(tag(" "), body_lang)),
         // Location appears to reference a URL, which by RFC 1738 (section 2.2) should be ASCII
         opt_opt(preceded(tag(" "), nstring_utf8)),
-        opt(preceded(tag(" "), body_extension)),
+        body_extensions,
     ))(i)?;
     Ok((
         i,
@@ -81,7 +81,7 @@ fn body_ext_mpart(i: &[u8]) -> IResult<&[u8], BodyExtMPart<'_>> {
         opt_opt(preceded(tag(" "), body_lang)),
         // Location appears to reference a URL, which by RFC 1738 (section 2.2) should be ASCII
         opt_opt(preceded(tag(" "), nstring_utf8)),
-        opt(preceded(tag(" "), body_extension)),
+        body_extensions,
     ))(i)?;
     Ok((
         i,
@@ -96,29 +96,37 @@ fn body_ext_mpart(i: &[u8]) -> IResult<&[u8], BodyExtMPart<'_>> {
 }
 
 fn body_encoding(i: &[u8]) -> IResult<&[u8], ContentEncoding<'_>> {
-    alt((
-        delimited(
-            char('"'),
-            alt((
-                map(tag_no_case("7BIT"), |_| ContentEncoding::SevenBit),
-                map(tag_no_case("8BIT"), |_| ContentEncoding::EightBit),
-                map(tag_no_case("BINARY"), |_| ContentEncoding::Binary),
-                map(tag_no_case("BASE64"), |_| ContentEncoding::Base64),
-                map(tag_no_case("QUOTED-PRINTABLE"), |_| {
-                    ContentEncoding::QuotedPrintable
-                }),
-            )),
-            char('"'),
-        ),
-        map(string_utf8, ContentEncoding::Other),
-    ))(i)
+    map(nstring_utf8, |encoding| match encoding {
+        // Some real-world IMAP servers (e.g. QQ Mail) emit `NIL` for
+        // `body-fld-enc` when a part omits `Content-Transfer-Encoding`.
+        // Per RFC 2045 §6.1, the default transfer encoding is `7bit`.
+        None => ContentEncoding::SevenBit,
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.eq_ignore_ascii_case("7BIT") {
+                ContentEncoding::SevenBit
+            } else if trimmed.eq_ignore_ascii_case("8BIT") {
+                ContentEncoding::EightBit
+            } else if trimmed.eq_ignore_ascii_case("BINARY") {
+                ContentEncoding::Binary
+            } else if trimmed.eq_ignore_ascii_case("BASE64") {
+                ContentEncoding::Base64
+            } else if trimmed.eq_ignore_ascii_case("QUOTED-PRINTABLE") {
+                ContentEncoding::QuotedPrintable
+            } else {
+                ContentEncoding::Other(value)
+            }
+        }
+    })(i)
 }
 
 fn body_lang(i: &[u8]) -> IResult<&[u8], Option<Vec<Cow<'_, str>>>> {
     alt((
         // body language seems to refer to RFC 3066 language tags, which should be ASCII-only
         map(nstring_utf8, |v| v.map(|s| vec![s])),
-        map(parenthesized_nonempty_list(string_utf8), Option::from),
+        map(parenthesized_list(string_utf8), |langs| {
+            (!langs.is_empty()).then_some(langs)
+        }),
     ))(i)
 }
 
@@ -126,11 +134,11 @@ fn body_param(i: &[u8]) -> IResult<&[u8], BodyParams<'_>> {
     alt((
         map(nil, |_| None),
         map(
-            parenthesized_nonempty_list(map(
-                tuple((string_utf8, tag(" "), string_utf8)),
-                |(key, _, val)| (key, val),
+            parenthesized_list(map(
+                tuple((string_utf8, tag(" "), nstring_utf8)),
+                |(key, _, val)| (key, val.unwrap_or(Cow::Borrowed(""))),
             )),
-            Option::from,
+            |params| (!params.is_empty()).then_some(params),
         ),
     ))(i)
 }
@@ -141,29 +149,46 @@ fn body_extension(i: &[u8]) -> IResult<&[u8], BodyExtension<'_>> {
         // Cannot find documentation on character encoding for body extension values.
         // So far, assuming UTF-8 seems fine, please report if you run into issues here.
         map(nstring_utf8, BodyExtension::Str),
-        map(
-            parenthesized_nonempty_list(body_extension),
-            BodyExtension::List,
-        ),
+        map(parenthesized_list(body_extension), BodyExtension::List),
     ))(i)
+}
+
+fn body_extensions(i: &[u8]) -> IResult<&[u8], Option<BodyExtension<'_>>> {
+    map(many0(preceded(tag(" "), body_extension)), |mut exts| {
+        match exts.len() {
+            0 => None,
+            1 => exts.pop(),
+            _ => Some(BodyExtension::List(exts)),
+        }
+    })(i)
 }
 
 fn body_disposition(i: &[u8]) -> IResult<&[u8], Option<ContentDisposition<'_>>> {
     alt((
         map(nil, |_| None),
-        paren_delimited(map(
-            tuple((string_utf8, tag(" "), body_param)),
-            |(ty, _, params)| Some(ContentDisposition { ty, params }),
-        )),
+        map(delimited(char('('), space0, char(')')), |_| None),
+        delimited(
+            char('('),
+            map(
+                tuple((string_utf8, opt(preceded(tag(" "), body_param)))),
+                |(ty, params)| {
+                    Some(ContentDisposition {
+                        ty,
+                        params: params.flatten(),
+                    })
+                },
+            ),
+            tuple((space0, char(')'))),
+        ),
     ))(i)
 }
 
 fn body_type_basic(i: &[u8]) -> IResult<&[u8], BodyStructure<'_>> {
     map(
         tuple((
-            string_utf8,
+            map(nstring_utf8, Option::unwrap_or_default),
             tag(" "),
-            string_utf8,
+            map(nstring_utf8, Option::unwrap_or_default),
             tag(" "),
             body_fields,
             body_ext_1part,
@@ -196,7 +221,7 @@ fn body_type_text(i: &[u8]) -> IResult<&[u8], BodyStructure<'_>> {
         tuple((
             tag_no_case("\"TEXT\""),
             tag(" "),
-            string_utf8,
+            map(nstring_utf8, Option::unwrap_or_default),
             tag(" "),
             body_fields,
             tag(" "),
@@ -269,31 +294,43 @@ fn body_type_message(i: &[u8]) -> IResult<&[u8], BodyStructure<'_>> {
 
 fn body_type_multipart(i: &[u8]) -> IResult<&[u8], BodyStructure<'_>> {
     map(
-        tuple((many1(body), tag(" "), string_utf8, body_ext_mpart)),
-        |(bodies, _, subtype, ext)| BodyStructure::Multipart {
-            common: BodyContentCommon {
-                ty: ContentType {
-                    ty: Cow::Borrowed("MULTIPART"),
-                    subtype,
-                    params: ext.param,
+        tuple((
+            pair(body, many0(preceded(opt(tag(" ")), body))),
+            tag(" "),
+            map(nstring_utf8, Option::unwrap_or_default),
+            body_ext_mpart,
+        )),
+        |((first, mut rest), _, subtype, ext)| {
+            rest.insert(0, first);
+            BodyStructure::Multipart {
+                common: BodyContentCommon {
+                    ty: ContentType {
+                        ty: Cow::Borrowed("MULTIPART"),
+                        subtype,
+                        params: ext.param,
+                    },
+                    disposition: ext.disposition,
+                    language: ext.language,
+                    location: ext.location,
                 },
-                disposition: ext.disposition,
-                language: ext.language,
-                location: ext.location,
-            },
-            bodies,
-            extension: ext.extension,
+                bodies: rest,
+                extension: ext.extension,
+            }
         },
     )(i)
 }
 
 pub(crate) fn body(i: &[u8]) -> IResult<&[u8], BodyStructure<'_>> {
-    paren_delimited(alt((
-        body_type_text,
-        body_type_message,
-        body_type_basic,
-        body_type_multipart,
-    )))(i)
+    delimited(
+        char('('),
+        alt((
+            body_type_text,
+            body_type_message,
+            body_type_basic,
+            body_type_multipart,
+        )),
+        tuple((space0, char(')'))),
+    )(i)
 }
 
 pub(crate) fn msg_att_body_structure(i: &[u8]) -> IResult<&[u8], AttributeValue<'_>> {
